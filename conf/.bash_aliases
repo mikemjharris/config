@@ -327,6 +327,11 @@ tmux_fzf_copy() {
 
 bindkey '^F' tmux_fzf_search  # Ctrl-F to trigger
 
+# Plain `claude` uses the work config; an explicit CLAUDE_CONFIG_DIR (as in the aliases below) still wins.
+claude() {
+  CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude-sw}" command claude "$@"
+}
+
 alias claude-me='CLAUDE_CONFIG_DIR=~/.claude claude --permission-mode auto'
 alias claude-sw='CLAUDE_CONFIG_DIR=~/.claude-sw claude --permission-mode auto'
 alias claude-api='CLAUDE_CONFIG_DIR=~/.claude-api claude --permission-mode auto'
