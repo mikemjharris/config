@@ -1,16 +1,11 @@
 #session
 # Layout:
-#   left column (40%): vim (top) + lazygit (bottom)
-#   right column (60%): two panes split 50/50
+#   top (50%):    claude-sw
+#   bottom (50%): spare shell
 attach -c "#{pane_current_path}"
 
-send-keys "vim ." C-m
+send-keys "claude-sw" C-m
 
-splitw -h -p 60
 splitw -v -p 50
 
-splitw -v -p 50 -t '{top-left}'
-send-keys -t '{bottom-left}' "lazygit" C-m
-send-keys -t '{top-right}' "claude-sw" C-m
-
-select-pane -t '{top-left}'
+select-pane -t '{top}'

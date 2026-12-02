@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Script to create a tmux session with multiple windows
-# Each window uses the shared four-pane layout (see tmux-window-layout.sh)
+# Each window uses the shared claude-over-terminal layout (see tmux-window-layout.sh)
 
 session="my_dev_session"
 
