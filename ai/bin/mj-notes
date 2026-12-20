@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Saved notes: Markdown files in one folder, each able to carry dated reminders.
+
+Usage:
+  mj-notes list [--json]          # every note: title, last updated, next reminder
+  mj-notes reminders [--all]      # reminders still to come (--all: sent ones too)
+  mj-notes path                   # the notes folder
+  mj-notes tick [--dry-run]       # send reminders that are due (what the timer runs)
+  mj-notes timer on|off|status    # the systemd user timer that runs tick each morning
+
+Notes live in ~/notes (or $MJ_NOTES_DIR), outside any git repo, because they're
+personal. Each is a .md file that may start with a header like this:
+
+  ---
+  title: Boiler service
+  updated: 2026-12-20
+  reminders:
+    - 2027-01-04: Ring the plumber to book the boiler service.
+    - 2027-01-08 18:00: Plumber tomorrow at 10:00.
+  ---
+
+A reminder is sent once, on Telegram, at its time (09:00 when only a date is
+given) or at the first tick after it if the box was off. It goes through
+admin-notify (the box's admin bot) when that's set up, else tg-send. What has
+been sent is kept in ~/.local/state/mj-notes.json, so editing a reminder's text
+or date makes it a new one that will be sent again.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(os.environ.get("MJ_NOTES_DIR", Path.home() / "notes"))
+STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "mj-notes.json"
+UNITS = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "systemd/user"
+DEFAULT_TIME = "09:00"
+NIGHT_STARTS, NIGHT_ENDS = 22, 8  # no messages in these hours
+
+SERVICE = """\
+[Unit]
+Description=Send reminders from saved notes (mj-notes)
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/mj-notes tick
+"""
+# Every 15 minutes, so a reminder with a time goes out close to it; Persistent catches up after downtime.
+TIMER = """\
+[Unit]
+Description=Send reminders from saved notes, checked every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+
+REMINDER = re.compile(r"^\s*-\s*(\d{4}-\d{2}-\d{2})(?:[ T](\d{1,2}:\d{2}))?\s*:\s*(.+?)\s*$")
+
+
+def parse(path: Path) -> dict:
+    """The note's header fields and reminders. A note without a header is titled by its first heading."""
+    text = path.read_text(encoding="utf-8")
+    note = {"file": path.name, "title": None, "updated": None, "reminders": []}
+    lines = text.splitlines()
+    body = lines
+    if lines and lines[0].strip() == "---":
+        end = next((i for i, l in enumerate(lines[1:], 1) if l.strip() == "---"), None)
+        if end is not None:
+            body = lines[end + 1 :]
+            in_reminders = False
+            for line in lines[1:end]:
+                if m := REMINDER.match(line):
+                    if in_reminders:
+                        date, time, what = m.groups()
+                        at = datetime.fromisoformat(f"{date}T{(time or DEFAULT_TIME).zfill(5)}")
+                        note["reminders"].append({"at": at, "text": what})
+                    continue
+                key, _, value = line.partition(":")
+                in_reminders = key.strip() == "reminders" and not value.strip()
+                if key.strip() in ("title", "updated") and value.strip():
+                    note[key.strip()] = value.strip()
+    if not note["title"]:
+        heading = next((l.lstrip("# ").strip() for l in body if l.startswith("#")), None)
+        note["title"] = heading or path.stem
+    if not note["updated"]:
+        note["updated"] = datetime.fromtimestamp(path.stat().st_mtime).date().isoformat()
+    return note
+
+
+def notes() -> list[dict]:
+    if not ROOT.is_dir():
+        return []
+    return sorted((parse(p) for p in ROOT.glob("*.md")), key=lambda n: n["updated"], reverse=True)
+
+
+def key(note: dict, r: dict) -> str:
+    raw = f"{note['file']}|{r['at'].isoformat()}|{r['text']}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE.read_text())
+    except (FileNotFoundError, ValueError):
+        return {"sent": {}}
+
+
+def save_state(state: dict) -> None:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2))
+    tmp.replace(STATE)
+
+
+def shown(at: datetime) -> str:
+    return at.strftime("%a %-d %b %Y") + ("" if at.strftime("%H:%M") == DEFAULT_TIME else at.strftime(" %H:%M"))
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    rows, now, sent = notes(), datetime.now(), load_state()["sent"]
+    if args.json:
+        print(json.dumps([{**n, "reminders": [{"at": r["at"].isoformat(), "text": r["text"], "sent": key(n, r) in sent}
+                                              for r in n["reminders"]]} for n in rows], indent=2))
+        return 0
+    if not rows:
+        print(f"No notes yet in {ROOT}.")
+        return 0
+    for i, n in enumerate(rows, 1):
+        upcoming = [r for r in n["reminders"] if key(n, r) not in sent]
+        nxt = f"  next reminder {shown(min(r['at'] for r in upcoming))}" if upcoming else ""
+        print(f"{i}. {n['title']}  ({n['file']}, updated {n['updated']}){nxt}")
+    return 0
+
+
+def cmd_reminders(args: argparse.Namespace) -> int:
+    sent = load_state()["sent"]
+    rows = sorted(((r, n, key(n, r) in sent) for n in notes() for r in n["reminders"]), key=lambda x: x[0]["at"])
+    rows = [x for x in rows if args.all or not x[2]]
+    if not rows:
+        print("No reminders to come.")
+    for r, n, was_sent in rows:
+        print(f"{shown(r['at'])}{'  (sent)' if was_sent else ''}  {r['text']}  [{n['file']}]")
+    return 0
+
+
+def notify(text: str) -> bool:
+    admin = Path.home() / ".config/admin-bot/token"
+    for cmd in (["admin-notify", text] if shutil.which("admin-notify") and admin.exists() else None,
+                ["tg-send", text] if shutil.which("tg-send") else None):
+        if cmd and subprocess.run(cmd, capture_output=True, timeout=30).returncode == 0:
+            return True
+    return False
+
+
+def cmd_tick(args: argparse.Namespace) -> int:
+    now = datetime.now()
+    if not args.dry_run and (now.hour >= NIGHT_STARTS or now.hour < NIGHT_ENDS):
+        return 0
+    state = load_state()
+    failed = 0
+    for n in notes():
+        for r in n["reminders"]:
+            k = key(n, r)
+            if r["at"] > now or k in state["sent"]:
+                continue
+            late = "" if (now - r["at"]).days < 1 else f" (due {shown(r['at'])})"
+            text = f"📝 {r['text']}{late}\nNote: {n['title']} ({ROOT / n['file']})"
+            if args.dry_run:
+                print(text)
+                continue
+            if notify(text):
+                state["sent"][k] = now.isoformat(timespec="seconds")
+            else:
+                failed += 1
+    if not args.dry_run:
+        save_state(state)
+    if failed:
+        print(f"{failed} reminder(s) couldn't be sent; will retry next tick.", file=sys.stderr)
+    return 1 if failed else 0
+
+
+def cmd_timer(args: argparse.Namespace) -> int:
+    if not shutil.which("systemctl"):
+        print("The timer needs systemd (Linux).", file=sys.stderr)
+        return 1
+    if args.action == "on":
+        UNITS.mkdir(parents=True, exist_ok=True)
+        (UNITS / "mj-notes.service").write_text(SERVICE)
+        (UNITS / "mj-notes.timer").write_text(TIMER)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "--user", "enable", "--now", "mj-notes.timer"], check=True)
+    elif args.action == "off":
+        subprocess.run(["systemctl", "--user", "disable", "--now", "mj-notes.timer"], check=True)
+    state = subprocess.run(["systemctl", "--user", "is-active", "mj-notes.timer"], capture_output=True, text=True)
+    on = state.stdout.strip() == "active"
+    print("timer on: due reminders are sent on Telegram" if on else "timer off: no reminders are sent")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="mj-notes", description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("list")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_list)
+    p = sub.add_parser("reminders")
+    p.add_argument("--all", action="store_true")
+    p.set_defaults(func=cmd_reminders)
+    sub.add_parser("path").set_defaults(func=lambda a: print(ROOT) or 0)
+    p = sub.add_parser("tick")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=cmd_tick)
+    p = sub.add_parser("timer")
+    p.add_argument("action", choices=["on", "off", "status"])
+    p.set_defaults(func=cmd_timer)
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
