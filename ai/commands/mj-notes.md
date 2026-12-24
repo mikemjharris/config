@@ -1,5 +1,5 @@
 ---
-allowed-tools: Bash(mj-notes list*), Bash(mj-notes reminders*), Bash(mj-notes path), Bash(mj-notes timer *), Read
+allowed-tools: Bash(mj-notes list*), Bash(mj-notes reminders*), Bash(mj-notes path), Bash(mj-notes timer *), Bash(mj-notes remind *), Bash(mj-notes unremind *), Read
 argument-hint: "[reminders | <number or name>]"
 description: List saved notes (in ~/notes) with their next reminder, or open one; notes can carry dated reminders sent on Telegram
 ---
@@ -54,5 +54,8 @@ next and any reminders to come. Don't paste the whole note unless asked.
 - A reminder is `- YYYY-MM-DD: text` or `- YYYY-MM-DD HH:MM: text` (09:00 if no time). The text is the whole
   Telegram message, so make it stand alone: what to do, and the key detail (time, place, who). Each is sent
   once; changing its date or text makes it a new reminder. None go out between 22:00 and 08:00.
+- To add or remove a single reminder, `mj-notes remind FILE WHEN TEXT [--title T]` and
+  `mj-notes unremind ID` (ids from `mj-notes list --json`) do it without hand-editing the header; scripts that
+  manage reminders (e.g. a web page synced from the box) use these.
 - Remove reminders that no longer apply. Leave sent ones or delete them; either is fine.
 - After saving, run `mj-notes reminders` and tell the user what will be sent and when.
