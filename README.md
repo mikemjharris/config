@@ -47,7 +47,7 @@ Most of this setup should work as it does for a standard ubuntu setup. A few thi
   - `skills/mj-project-baseline` - Checks a project for those and adds what's missing, with the tools to use per stack
   - `/mj-full-pr-review` - Runs the `mj-review-*` agents in parallel (correctness, tests, comments and docs, simplicity, security, performance) plus the PR's open comments, checks and ranks the findings, then asks whether to post them to the PR and whether to start fixing
   - `bin/mj-followups` - List and run local follow-ups saved by `/mj-follow-up`; `mj-followups timer on` lets a systemd user timer start the due ones (a Claude session with Remote Control) and send reminders
-  - `bin/mj-notes` and `/mj-notes` - Saved notes: Markdown files in `~/notes` (kept out of git), each with optional dated reminders in its header; `mj-notes timer on` sends due reminders on Telegram
+  - `bin/mj-notes` and `/mj-notes` - Saved notes: Markdown files in `~/notes` (kept out of git), each with optional dated reminders in its header; `mj-notes timer on` sends due reminders on Telegram; `mj-notes remind`/`unremind` add or remove one
 - **`bin/`** - Configuration installation and setup scripts
   - `install-brew-packages.sh` - Install Homebrew packages (macOS)
   - `install-linux.sh` - Linux system setup

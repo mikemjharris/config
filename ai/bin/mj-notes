@@ -4,6 +4,10 @@
 Usage:
   mj-notes list [--json]          # every note: title, last updated, next reminder
   mj-notes reminders [--all]      # reminders still to come (--all: sent ones too)
+  mj-notes remind FILE WHEN TEXT [--title T]
+                                  # add a reminder to a note (WHEN: YYYY-MM-DD[ HH:MM]); a new
+                                  # FILE (kebab-case .md) is created with --title
+  mj-notes unremind ID            # remove a reminder by its id (from list --json)
   mj-notes path                   # the notes folder
   mj-notes tick [--dry-run]       # send reminders that are due (what the timer runs)
   mj-notes timer on|off|status    # the systemd user timer that runs tick each morning
@@ -35,7 +39,7 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 ROOT = Path(os.environ.get("MJ_NOTES_DIR", Path.home() / "notes"))
@@ -131,8 +135,9 @@ def shown(at: datetime) -> str:
 def cmd_list(args: argparse.Namespace) -> int:
     rows, now, sent = notes(), datetime.now(), load_state()["sent"]
     if args.json:
-        print(json.dumps([{**n, "reminders": [{"at": r["at"].isoformat(), "text": r["text"], "sent": key(n, r) in sent}
-                                              for r in n["reminders"]]} for n in rows], indent=2))
+        print(json.dumps([{**n, "reminders": [{"id": key(n, r), "at": r["at"].isoformat(), "text": r["text"],
+                                               "sent": key(n, r) in sent} for r in n["reminders"]]}
+                          for n in rows], indent=2))
         return 0
     if not rows:
         print(f"No notes yet in {ROOT}.")
@@ -153,6 +158,105 @@ def cmd_reminders(args: argparse.Namespace) -> int:
     for r, n, was_sent in rows:
         print(f"{shown(r['at'])}{'  (sent)' if was_sent else ''}  {r['text']}  [{n['file']}]")
     return 0
+
+
+NOTE_FILE = re.compile(r"^[a-z0-9][a-z0-9-]{0,60}\.md$")
+WHEN = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:[ T](\d{1,2}:\d{2}))?$")
+
+
+def header_bounds(lines: list[str]) -> tuple[int, int] | None:
+    """Indexes of the opening and closing --- of the note's header, if it has one."""
+    if lines and lines[0].strip() == "---":
+        end = next((i for i, l in enumerate(lines[1:], 1) if l.strip() == "---"), None)
+        if end is not None:
+            return 0, end
+    return None
+
+
+def set_updated(lines: list[str], end: int) -> int:
+    """Sets the header's updated: to today (adding it if missing); returns the header's new end."""
+    today = f"updated: {date.today().isoformat()}"
+    for i in range(1, end):
+        if lines[i].partition(":")[0].strip() == "updated":
+            lines[i] = today
+            return end
+    after = next((i for i in range(1, end) if lines[i].partition(":")[0].strip() == "title"), 0)
+    lines.insert(after + 1, today)
+    return end + 1
+
+
+def cmd_remind(args: argparse.Namespace) -> int:
+    if not NOTE_FILE.match(args.file):
+        print("FILE must be a kebab-case name ending .md, e.g. boiler-service.md", file=sys.stderr)
+        return 2
+    m = WHEN.match(args.when.strip())
+    try:
+        at = datetime.fromisoformat(f"{m[1]}T{(m[2] or DEFAULT_TIME).zfill(5)}") if m else None
+    except ValueError:
+        at = None
+    text = " ".join(args.text.split())
+    if not at or not text:
+        print("WHEN must be YYYY-MM-DD or YYYY-MM-DD HH:MM, and TEXT can't be empty", file=sys.stderr)
+        return 2
+    when = at.strftime("%Y-%m-%d") if not m[2] else at.strftime("%Y-%m-%d %H:%M")
+    line = f"  - {when}: {text}"
+    path = ROOT / args.file
+    if path.exists():
+        lines = path.read_text(encoding="utf-8").splitlines()
+    else:
+        if not args.title:
+            print(f"There's no note {args.file}; give --title to start one", file=sys.stderr)
+            return 1
+        title = " ".join(args.title.split())
+        lines = [f"# {title}"]
+        lines[:0] = ["---", f"title: {title}", "reminders:", "---", ""]
+    bounds = header_bounds(lines)
+    if not bounds:
+        title = parse(path)["title"] if path.exists() else args.file
+        lines[:0] = ["---", f"title: {title}", "---", ""]
+        bounds = (0, 2)
+    end = set_updated(lines, bounds[1])
+    start = next((i for i in range(1, end) if lines[i].partition(":")[0].strip() == "reminders"), None)
+    if start is None:
+        lines.insert(end, "reminders:")
+        start, end = end, end + 1
+    elif lines[start].partition(":")[2].strip():
+        print(f"{args.file}'s reminders: line isn't a list; fix it by hand", file=sys.stderr)
+        return 1
+    # Keep the list in date order: before the first reminder that's later than this one.
+    pos = start + 1
+    while pos < end and (r := REMINDER.match(lines[pos])):
+        if datetime.fromisoformat(f"{r[1]}T{(r[2] or DEFAULT_TIME).zfill(5)}") > at:
+            break
+        pos += 1
+    lines.insert(pos, line)
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.chmod(0o600)
+    note = parse(path)
+    print(key(note, {"at": at, "text": text}))
+    return 0
+
+
+def cmd_unremind(args: argparse.Namespace) -> int:
+    for n in notes():
+        for r in n["reminders"]:
+            if key(n, r) != args.id:
+                continue
+            path = ROOT / n["file"]
+            lines = path.read_text(encoding="utf-8").splitlines()
+            _, end = header_bounds(lines)
+            for i in range(1, end):
+                m = REMINDER.match(lines[i])
+                if m and m[3] == r["text"] and datetime.fromisoformat(
+                        f"{m[1]}T{(m[2] or DEFAULT_TIME).zfill(5)}") == r["at"]:
+                    del lines[i]
+                    set_updated(lines, end - 1)
+                    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    print(f"removed from {n['file']}: {r['text']}")
+                    return 0
+    print(f"no reminder with id {args.id}", file=sys.stderr)
+    return 1
 
 
 def notify(text: str) -> bool:
@@ -218,6 +322,15 @@ def main() -> int:
     p = sub.add_parser("reminders")
     p.add_argument("--all", action="store_true")
     p.set_defaults(func=cmd_reminders)
+    p = sub.add_parser("remind")
+    p.add_argument("file")
+    p.add_argument("when")
+    p.add_argument("text")
+    p.add_argument("--title")
+    p.set_defaults(func=cmd_remind)
+    p = sub.add_parser("unremind")
+    p.add_argument("id")
+    p.set_defaults(func=cmd_unremind)
     sub.add_parser("path").set_defaults(func=lambda a: print(ROOT) or 0)
     p = sub.add_parser("tick")
     p.add_argument("--dry-run", action="store_true")
